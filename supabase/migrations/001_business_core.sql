@@ -207,7 +207,7 @@ create policy "Managers and staff can manage products"
   using (
     exists (
       select 1 from public.business_members m
-      where m.business_id = business_id and m.user_id = (select auth.uid())
+      where m.business_id = public.products.business_id and m.user_id = (select auth.uid())
         and m.is_active = true and m.role in ('owner', 'admin', 'manager', 'staff')
     )
     or exists (
@@ -218,7 +218,7 @@ create policy "Managers and staff can manage products"
   with check (
     exists (
       select 1 from public.business_members m
-      where m.business_id = business_id and m.user_id = (select auth.uid())
+      where m.business_id = public.products.business_id and m.user_id = (select auth.uid())
         and m.is_active = true and m.role in ('owner', 'admin', 'manager', 'staff')
     )
     or exists (
