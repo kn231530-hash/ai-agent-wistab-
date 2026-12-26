@@ -2,6 +2,8 @@
 -- Apply only to the Supabase project explicitly selected by the project owner.
 create extension if not exists pgcrypto;
 
+create schema if not exists private;
+
 create type public.business_role as enum ('owner', 'admin', 'manager', 'staff', 'accountant', 'viewer');
 
 create table public.business_categories (
@@ -68,50 +70,56 @@ create index products_business_idx on public.products (business_id, name);
 create index business_members_user_idx on public.business_members (user_id, business_id)
   where is_active = true;
 
--- Security-definer helpers avoid recursive RLS lookups on business_members.
-create or replace function public.is_business_member(target_business_id uuid)
+-- Private helpers keep security-definer functions outside exposed API schemas.
+create or replace function private.is_business_member(target_business_id uuid)
 returns boolean
 language sql
 stable
 security definer
-set search_path = public, auth
-as $
+set search_path = ''
+as $$
   select exists (
     select 1
     from public.business_members m
     where m.business_id = target_business_id
-      and m.user_id = auth.uid()
+      and m.user_id = (select auth.uid())
       and m.is_active = true
   );
-$;
+$$;
 
-create or replace function public.can_manage_business_members(target_business_id uuid)
+create or replace function private.can_manage_business_members(target_business_id uuid)
 returns boolean
 language sql
 stable
 security definer
-set search_path = public, auth
-as $
+set search_path = ''
+as $$
   select exists (
     select 1 from public.businesses b
-    where b.id = target_business_id and b.owner_user_id = auth.uid()
+    where b.id = target_business_id and b.owner_user_id = (select auth.uid())
   ) or exists (
     select 1 from public.business_members m
     where m.business_id = target_business_id
-      and m.user_id = auth.uid()
+      and m.user_id = (select auth.uid())
       and m.is_active = true
       and m.role in ('owner', 'admin')
   );
-$;
+$$;
 
--- Listing verification is controlled by a trusted server/admin process, not by the listing owner.
-create or replace function public.guard_business_verification_fields()
+revoke all on function private.is_business_member(uuid) from public, anon;
+revoke all on function private.can_manage_business_members(uuid) from public, anon;
+grant usage on schema private to authenticated;
+grant execute on function private.is_business_member(uuid) to authenticated;
+grant execute on function private.can_manage_business_members(uuid) to authenticated;
+
+-- Only trusted service-role requests may change verification/publication fields.
+create or replace function private.guard_business_verification_fields()
 returns trigger
 language plpgsql
-set search_path = public, auth
-as $
+set search_path = ''
+as $$
 begin
-  if coalesce(auth.role(), '') <> 'service_role'
+  if coalesce(current_setting('request.jwt.claim.role', true), '') <> 'service_role'
      and (
        new.verification_status is distinct from old.verification_status
        or new.directory_visible is distinct from old.directory_visible
@@ -120,11 +128,13 @@ begin
   end if;
   return new;
 end;
-$;
+$$;
+
+revoke all on function private.guard_business_verification_fields() from public, anon, authenticated;
 
 create trigger businesses_guard_verification
 before update on public.businesses
-for each row execute function public.guard_business_verification_fields();
+for each row execute function private.guard_business_verification_fields();
 
 alter table public.business_categories enable row level security;
 alter table public.businesses enable row level security;
@@ -142,29 +152,29 @@ create policy "Public can read verified directory listings"
 create policy "Members can read their businesses"
   on public.businesses for select
   to authenticated
-  using (owner_user_id = auth.uid() or public.is_business_member(id));
+  using (owner_user_id = (select auth.uid()) or (select private.is_business_member(id)));
 
 create policy "Authenticated users can submit a business"
   on public.businesses for insert
   to authenticated
-  with check (owner_user_id = auth.uid() and verification_status = 'pending' and directory_visible = false);
+  with check (owner_user_id = (select auth.uid()) and verification_status = 'pending' and directory_visible = false);
 
 create policy "Owners and admins can update business profile"
   on public.businesses for update
   to authenticated
   using (
-    owner_user_id = auth.uid()
+    owner_user_id = (select auth.uid())
     or exists (
       select 1 from public.business_members m
-      where m.business_id = id and m.user_id = auth.uid()
+      where m.business_id = id and m.user_id = (select auth.uid())
         and m.is_active = true and m.role in ('owner', 'admin')
     )
   )
   with check (
-    owner_user_id = auth.uid()
+    owner_user_id = (select auth.uid())
     or exists (
       select 1 from public.business_members m
-      where m.business_id = id and m.user_id = auth.uid()
+      where m.business_id = id and m.user_id = (select auth.uid())
         and m.is_active = true and m.role in ('owner', 'admin')
     )
   );
@@ -172,21 +182,24 @@ create policy "Owners and admins can update business profile"
 create policy "Users can read their own memberships"
   on public.business_members for select
   to authenticated
-  using (user_id = auth.uid() or public.is_business_member(business_id));
+  using (user_id = (select auth.uid()) or (select private.is_business_member(business_id)));
 
 create policy "Business owners and admins can manage memberships"
   on public.business_members for all
   to authenticated
-  using (public.can_manage_business_members(business_id))
-  with check (public.can_manage_business_members(business_id));
+  using ((select private.can_manage_business_members(business_id)))
+  with check ((select private.can_manage_business_members(business_id)));
 
 create policy "Members can read products"
   on public.products for select
   to authenticated
-  using (public.is_business_member(business_id) or exists (
-    select 1 from public.businesses b
-    where b.id = business_id and b.owner_user_id = auth.uid()
-  ));
+  using (
+    (select private.is_business_member(business_id))
+    or exists (
+      select 1 from public.businesses b
+      where b.id = business_id and b.owner_user_id = (select auth.uid())
+    )
+  );
 
 create policy "Managers and staff can manage products"
   on public.products for all
@@ -194,23 +207,23 @@ create policy "Managers and staff can manage products"
   using (
     exists (
       select 1 from public.business_members m
-      where m.business_id = business_id and m.user_id = auth.uid()
+      where m.business_id = business_id and m.user_id = (select auth.uid())
         and m.is_active = true and m.role in ('owner', 'admin', 'manager', 'staff')
     )
     or exists (
       select 1 from public.businesses b
-      where b.id = business_id and b.owner_user_id = auth.uid()
+      where b.id = business_id and b.owner_user_id = (select auth.uid())
     )
   )
   with check (
     exists (
       select 1 from public.business_members m
-      where m.business_id = business_id and m.user_id = auth.uid()
+      where m.business_id = business_id and m.user_id = (select auth.uid())
         and m.is_active = true and m.role in ('owner', 'admin', 'manager', 'staff')
     )
     or exists (
       select 1 from public.businesses b
-      where b.id = business_id and b.owner_user_id = auth.uid()
+      where b.id = business_id and b.owner_user_id = (select auth.uid())
     )
   );
 
