@@ -68,14 +68,14 @@ create index products_business_idx on public.products (business_id, name);
 create index business_members_user_idx on public.business_members (user_id, business_id)
   where is_active = true;
 
--- Security-definer membership check avoids recursive RLS lookups on business_members.
+-- Security-definer helpers avoid recursive RLS lookups on business_members.
 create or replace function public.is_business_member(target_business_id uuid)
 returns boolean
 language sql
 stable
 security definer
 set search_path = public, auth
-as $$
+as $
   select exists (
     select 1
     from public.business_members m
@@ -83,7 +83,48 @@ as $$
       and m.user_id = auth.uid()
       and m.is_active = true
   );
-$$;
+$;
+
+create or replace function public.can_manage_business_members(target_business_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public, auth
+as $
+  select exists (
+    select 1 from public.businesses b
+    where b.id = target_business_id and b.owner_user_id = auth.uid()
+  ) or exists (
+    select 1 from public.business_members m
+    where m.business_id = target_business_id
+      and m.user_id = auth.uid()
+      and m.is_active = true
+      and m.role in ('owner', 'admin')
+  );
+$;
+
+-- Listing verification is controlled by a trusted server/admin process, not by the listing owner.
+create or replace function public.guard_business_verification_fields()
+returns trigger
+language plpgsql
+set search_path = public, auth
+as $
+begin
+  if coalesce(auth.role(), '') <> 'service_role'
+     and (
+       new.verification_status is distinct from old.verification_status
+       or new.directory_visible is distinct from old.directory_visible
+     ) then
+    raise exception 'Only an authorized administrator can change listing verification or directory visibility';
+  end if;
+  return new;
+end;
+$;
+
+create trigger businesses_guard_verification
+before update on public.businesses
+for each row execute function public.guard_business_verification_fields();
 
 alter table public.business_categories enable row level security;
 alter table public.businesses enable row level security;
@@ -136,28 +177,8 @@ create policy "Users can read their own memberships"
 create policy "Business owners and admins can manage memberships"
   on public.business_members for all
   to authenticated
-  using (
-    exists (
-      select 1 from public.businesses b
-      where b.id = business_id and b.owner_user_id = auth.uid()
-    )
-    or exists (
-      select 1 from public.business_members m
-      where m.business_id = business_id and m.user_id = auth.uid()
-        and m.is_active = true and m.role in ('owner', 'admin')
-    )
-  )
-  with check (
-    exists (
-      select 1 from public.businesses b
-      where b.id = business_id and b.owner_user_id = auth.uid()
-    )
-    or exists (
-      select 1 from public.business_members m
-      where m.business_id = business_id and m.user_id = auth.uid()
-        and m.is_active = true and m.role in ('owner', 'admin')
-    )
-  );
+  using (public.can_manage_business_members(business_id))
+  with check (public.can_manage_business_members(business_id));
 
 create policy "Members can read products"
   on public.products for select
